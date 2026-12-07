@@ -7,6 +7,7 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Matrix
 import android.graphics.SurfaceTexture
+import android.hardware.camera2.CameraCharacteristics
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
@@ -21,7 +22,13 @@ import android.view.*
 import android.widget.*
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.OptIn
+import androidx.camera.camera2.interop.Camera2CameraInfo
+import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.*
+import androidx.camera.core.resolutionselector.AspectRatioStrategy
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.core.content.ContextCompat
 import com.google.mediapipe.framework.image.BitmapImageBuilder
@@ -46,10 +53,9 @@ import java.util.concurrent.atomic.AtomicReference
 
 /**
  * CINEMATIC VIDEO - OPTIMIZAT PENTRU MOTOROLA MOTO G34 5G (Snapdragon 695 / Adreno 619)
- * Include:
- * - Detecție & Urmărire Automată Animale (Câini, Pisici etc.) prin EfficientDet-Lite0
- * - Segmentare Neurală Portrete & Oameni prin Selfie Segmenter
- * - Tap-to-Track (urmărire activă la atingere) + Rack Focus optic
+ * - Senzor Principal 50MP (Camera ID "0") fără distorsiuni wide/macro
+ * - Framing Cinematic 1.2x (echivalent obiectiv portret, fără efect fisheye)
+ * - Detecție & Urmărire Automată Animale (Câini, Pisici) + Portrete + Tap-to-Track
  */
 class MainActivity : ComponentActivity() {
 
@@ -60,6 +66,7 @@ class MainActivity : ComponentActivity() {
         private const val VIDEO_BITRATE = 16_000_000
         private const val SEGMENTER_MODEL = "selfie_segmenter.tflite"
         private const val OBJECT_DETECTOR_MODEL = "efficientdet_lite0.tflite"
+        private const val CINEMATIC_FOCAL_CROP_ZOOM = 1.20f // Elimină distorsiunea wide, ca pe iPhone
     }
 
     private lateinit var textureView: TextureView
@@ -209,9 +216,8 @@ class MainActivity : ComponentActivity() {
         topBar.addView(switchCinematicGrade)
         rootLayout.addView(topBar)
 
-        // Indicator inteligent subiect detectat (ex: "CÂINE DETECTAT • URMĂRIRE ACTIVĂ")
         txtSubjectBadge = TextView(this).apply {
-            text = "AUTO AI: PERSOANE & ANIMALE"
+            text = "SENZOR PRINCIPAL 50MP • AI ACTIV"
             setTextColor(android.graphics.Color.parseColor("#FFD60A"))
             textSize = 11f
             setTypeface(null, android.graphics.Typeface.BOLD)
@@ -305,7 +311,6 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun initMediaPipeModelsSafe() {
-        // 1. Inițializare Segmentare Portret / Persoane
         try {
             assets.open(SEGMENTER_MODEL).close()
             val baseOptions = BaseOptions.builder()
@@ -331,7 +336,6 @@ class MainActivity : ComponentActivity() {
             Log.e(TAG, "Eroare inițializare Segmenter: ${t.message}", t)
         }
 
-        // 2. Inițializare Detector Obiecte & Animale (Câini, Pisici, Păsări etc.)
         try {
             assets.open(OBJECT_DETECTOR_MODEL).close()
             val detectorBase = BaseOptions.builder()
@@ -363,7 +367,6 @@ class MainActivity : ComponentActivity() {
         val detections = result.detections()
         if (detections.isEmpty() || imgW <= 0 || imgH <= 0) return
 
-        // Prioritizăm câinii și animalele de companie în fața altor obiecte
         val preferredAnimal = detections.firstOrNull { det ->
             val cat = det.categories().firstOrNull()?.categoryName()?.lowercase(Locale.US) ?: ""
             cat == "dog" || cat == "cat" || cat == "bird" || cat == "horse"
@@ -377,7 +380,6 @@ class MainActivity : ComponentActivity() {
         val radiusX = ((box.width() / imgW.toFloat()) * 0.58f).coerceIn(0.14f, 0.48f)
         val radiusY = ((box.height() / imgH.toFloat()) * 0.58f).coerceIn(0.16f, 0.55f)
 
-        // Dacă utilizatorul a apăsat manual pe un alt subiect, verificăm dacă detecția AI corespunde zonei
         val distToManual = kotlin.math.hypot(centerX - trackedNormX, centerY - trackedNormY)
         if (!manualSubjectLock || distToManual < 0.25f) {
             trackedNormX = trackedNormX * 0.35f + centerX * 0.65f
@@ -409,7 +411,6 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            // Actualizăm autofocusul fizic al camerei Motorola G34 5G la fiecare 1.2 secunde pe animal
             val now = System.currentTimeMillis()
             if (now - lastAutoFocusTimestamp > 1200 && textureView.width > 0 && textureView.height > 0) {
                 lastAutoFocusTimestamp = now
@@ -479,6 +480,37 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /**
+     * Selectează strict senzorul principal de 50MP (Camera ID "0" / distanța focală cea mai mare de pe spate)
+     * evitând complet senzorul secundar wide/macro de pe Motorola Moto G34 5G.
+     */
+    @OptIn(ExperimentalCamera2Interop::class)
+    private fun selectMain50MPCamera(cameraProvider: ProcessCameraProvider): CameraSelector {
+        val backCameras = cameraProvider.availableCameraInfos.filter { info ->
+            val lensFacing = Camera2CameraInfo.from(info)
+                .getCameraCharacteristic(CameraCharacteristics.LENS_FACING)
+            lensFacing == CameraCharacteristics.LENS_FACING_BACK
+        }
+
+        val mainSensor = backCameras.firstOrNull { info ->
+            Camera2CameraInfo.from(info).cameraId == "0"
+        } ?: backCameras.maxByOrNull { info ->
+            val focalLengths = Camera2CameraInfo.from(info)
+                .getCameraCharacteristic(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
+            focalLengths?.maxOrNull() ?: 0f
+        }
+
+        return if (mainSensor != null) {
+            CameraSelector.Builder()
+                .addCameraFilter { cameraInfos ->
+                    cameraInfos.filter { it == mainSensor }
+                }
+                .build()
+        } else {
+            CameraSelector.DEFAULT_BACK_CAMERA
+        }
+    }
+
     @SuppressLint("RestrictedApi")
     private fun startCameraX(glSurfaceTexture: SurfaceTexture) {
         val cameraProviderFuture = ProcessCameraProvider.getInstance(this)
@@ -486,8 +518,15 @@ class MainActivity : ComponentActivity() {
             try {
                 val cameraProvider = cameraProviderFuture.get()
 
+                val resolutionSelector = ResolutionSelector.Builder()
+                    .setAspectRatioStrategy(AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY)
+                    .setResolutionStrategy(
+                        ResolutionStrategy(VIDEO_SIZE, ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER)
+                    )
+                    .build()
+
                 val preview = Preview.Builder()
-                    .setTargetResolution(VIDEO_SIZE)
+                    .setResolutionSelector(resolutionSelector)
                     .build()
 
                 preview.setSurfaceProvider { request ->
@@ -495,14 +534,22 @@ class MainActivity : ComponentActivity() {
                         request.resolution.width,
                         request.resolution.height
                     )
+                    glRenderer?.setCameraBufferSize(request.resolution.width, request.resolution.height)
                     val surface = Surface(glSurfaceTexture)
                     request.provideSurface(surface, cameraExecutor) {
                         surface.release()
                     }
                 }
 
+                val analysisResolution = ResolutionSelector.Builder()
+                    .setAspectRatioStrategy(AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY)
+                    .setResolutionStrategy(
+                        ResolutionStrategy(Size(640, 360), ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER)
+                    )
+                    .build()
+
                 val imageAnalysis = ImageAnalysis.Builder()
-                    .setTargetResolution(Size(360, 640))
+                    .setResolutionSelector(analysisResolution)
                     .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                     .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
                     .build()
@@ -511,18 +558,20 @@ class MainActivity : ComponentActivity() {
                     analyzeFrameForBokeh(imageProxy)
                 }
 
-                val cameraSelector = CameraSelector.Builder()
-                    .requireLensFacing(CameraSelector.LENS_FACING_BACK)
-                    .build()
+                val mainCameraSelector = selectMain50MPCamera(cameraProvider)
 
                 cameraProvider.unbindAll()
                 val camera = cameraProvider.bindToLifecycle(
                     this,
-                    cameraSelector,
+                    mainCameraSelector,
                     preview,
                     imageAnalysis
                 )
                 cameraControl = camera.cameraControl
+
+                // Aplicăm un zoom optic/crop subtil 1.2x (exact ca obiectivul Cinematic de pe iPhone)
+                // pentru a elimina complet efectul de unghi larg / distorsiune de margine
+                cameraControl?.setZoomRatio(CINEMATIC_FOCAL_CROP_ZOOM)
             } catch (e: Exception) {
                 Log.e(TAG, "Eroare CameraX: ${e.message}", e)
                 Toast.makeText(this, "Eroare cameră: ${e.localizedMessage}", Toast.LENGTH_LONG).show()
@@ -543,16 +592,12 @@ class MainActivity : ComponentActivity() {
                 bitmap
             }
 
-            // 1. Urmărire rapidă între cadrele AI (menține pătratul lipit de câine la mișcări bruște)
             updateSubjectTracking(finalBitmap)
 
             val timestampMs = System.nanoTime() / 1_000_000
             val mpImage = BitmapImageBuilder(finalBitmap).build()
 
-            // 2. Detecție animale (câini, pisici etc.)
             detector?.detectAsync(mpImage, timestampMs)
-
-            // 3. Segmentare persoane
             segmenter?.segmentAsync(mpImage, timestampMs)
         } catch (e: Exception) {
             Log.w(TAG, "Frame skip: ${e.message}")
@@ -771,6 +816,8 @@ class MainActivity : ComponentActivity() {
         @Volatile private var running = true
         private var viewportWidth = initWidth
         private var viewportHeight = initHeight
+        @Volatile private var camWidth = 1920
+        @Volatile private var camHeight = 1080
 
         private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
         private var eglContext: EGLContext = EGL14.EGL_NO_CONTEXT
@@ -811,6 +858,11 @@ class MainActivity : ComponentActivity() {
             viewportHeight = h
         }
 
+        fun setCameraBufferSize(w: Int, h: Int) {
+            camWidth = w
+            camHeight = h
+        }
+
         override fun run() {
             try {
                 initEGL()
@@ -832,14 +884,14 @@ class MainActivity : ComponentActivity() {
 
                         EGL14.eglMakeCurrent(eglDisplay, eglWindowSurface, eglWindowSurface, eglContext)
                         GLES20.glViewport(0, 0, viewportWidth, viewportHeight)
-                        drawCinematicFrame(transformMatrix)
+                        drawCinematicFrame(transformMatrix, viewportWidth, viewportHeight)
                         EGL14.eglSwapBuffers(eglDisplay, eglWindowSurface)
 
                         if (isEncoding.get() && eglEncoderSurface != EGL14.EGL_NO_SURFACE) {
                             drainEncoder(false)
                             EGL14.eglMakeCurrent(eglDisplay, eglEncoderSurface, eglEncoderSurface, eglContext)
                             GLES20.glViewport(0, 0, VIDEO_SIZE.height, VIDEO_SIZE.width)
-                            drawCinematicFrame(transformMatrix)
+                            drawCinematicFrame(transformMatrix, VIDEO_SIZE.height, VIDEO_SIZE.width)
                             EGLExt.eglPresentationTimeANDROID(
                                 eglDisplay,
                                 eglEncoderSurface,
@@ -943,8 +995,22 @@ class MainActivity : ComponentActivity() {
             )
         }
 
-        private fun drawCinematicFrame(stMatrix: FloatArray) {
+        private fun drawCinematicFrame(stMatrix: FloatArray, targetW: Int, targetH: Int) {
             GLES20.glUseProgram(shaderProgram)
+
+            // Center-Crop proporțional (elimină orice întindere sau deformare pe verticală/orizontală)
+            val portraitCamW = camHeight.toFloat().coerceAtLeast(1f)
+            val portraitCamH = camWidth.toFloat().coerceAtLeast(1f)
+            val camAspect = portraitCamW / portraitCamH
+            val viewAspect = targetW.toFloat() / targetH.toFloat().coerceAtLeast(1f)
+
+            var scaleX = 1.0f
+            var scaleY = 1.0f
+            if (viewAspect < camAspect) {
+                scaleX = viewAspect / camAspect
+            } else {
+                scaleY = camAspect / viewAspect
+            }
 
             quadVertices.position(0)
             val posLoc = GLES20.glGetAttribLocation(shaderProgram, "aPosition")
@@ -956,6 +1022,10 @@ class MainActivity : ComponentActivity() {
             GLES20.glEnableVertexAttribArray(texLoc)
             GLES20.glVertexAttribPointer(texLoc, 2, GLES20.GL_FLOAT, false, 16, quadVertices)
 
+            GLES20.glUniform2f(
+                GLES20.glGetUniformLocation(shaderProgram, "uCropScale"),
+                scaleX, scaleY
+            )
             GLES20.glUniformMatrix4fv(
                 GLES20.glGetUniformLocation(shaderProgram, "uSTMatrix"),
                 1, false, stMatrix, 0
@@ -1121,13 +1191,15 @@ private const val VERTEX_SHADER = """
 attribute vec4 aPosition;
 attribute vec4 aTexCoord;
 uniform mat4 uSTMatrix;
+uniform vec2 uCropScale;
 varying vec2 vTexCoord;
 varying vec2 vScreenCoord;
 
 void main() {
     gl_Position = aPosition;
-    vScreenCoord = aTexCoord.xy;
-    vTexCoord = (uSTMatrix * aTexCoord).xy;
+    vec2 centeredUV = (aTexCoord.xy - 0.5) * uCropScale + 0.5;
+    vScreenCoord = centeredUV;
+    vTexCoord = (uSTMatrix * vec4(centeredUV, 0.0, 1.0)).xy;
 }
 """
 
@@ -1153,7 +1225,6 @@ const int BOKEH_SAMPLES = 28;
 void main() {
     vec4 sharpColor = texture2D(uCameraTex, vTexCoord);
 
-    // 1. Mască AI pentru persoane
     vec2 maskUV = vec2(vScreenCoord.x, vScreenCoord.y);
     float maskCenter = texture2D(uMaskTex, maskUV).r;
     float maskBlur = (
@@ -1164,21 +1235,18 @@ void main() {
     ) * 0.25;
     float aiPersonMask = smoothstep(0.30, 0.75, mix(maskCenter, maskBlur, 0.5)) * uHasPerson;
 
-    // 2. Decupaj inteligent adaptat la dimensiunea animalului/subiectului (câine, pisică etc.)
     vec3 focusColor = texture2D(uCameraTex, (uSTMatrix * vec4(uFocusPoint, 0.0, 1.0)).xy).rgb;
     float colorSimilarity = 1.0 - smoothstep(0.08, 0.45, distance(sharpColor.rgb, focusColor));
 
     vec2 normalizedDelta = (vScreenCoord - uFocusPoint) / max(uSubjectRadius, vec2(0.12));
     float ellipticalDist = length(normalizedDelta);
 
-    // Corpul animalului rămâne clar, iar conturul blănii se îmbină natural cu fundalul
     float subjectCore = 1.0 - smoothstep(0.65, 1.15, ellipticalDist);
     float subjectFurEdge = (1.0 - smoothstep(0.85, 1.55, ellipticalDist)) * colorSimilarity;
     float trackedSubjectMask = clamp(max(subjectCore, subjectFurEdge * 0.90), 0.0, 1.0);
 
     float finalSubjectSharpness = max(aiPersonMask, trackedSubjectMask);
 
-    // Profunzime progresivă în funcție de distanța față de planul de focalizare
     float progressiveDepth = clamp(
         (1.0 - finalSubjectSharpness) * smoothstep(0.55, 1.85, ellipticalDist + (1.0 - finalSubjectSharpness) * 0.45),
         0.0,
