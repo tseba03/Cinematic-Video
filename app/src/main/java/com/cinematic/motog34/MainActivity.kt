@@ -12,7 +12,6 @@ import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.media.MediaMuxer
 import android.opengl.*
-import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
@@ -32,6 +31,8 @@ import com.google.mediapipe.tasks.core.Delegate
 import com.google.mediapipe.tasks.vision.core.RunningMode
 import com.google.mediapipe.tasks.vision.imagesegmenter.ImageSegmenter
 import com.google.mediapipe.tasks.vision.imagesegmenter.ImageSegmenterResult
+import com.google.mediapipe.tasks.vision.objectdetector.ObjectDetector
+import com.google.mediapipe.tasks.vision.objectdetector.ObjectDetectorResult
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -44,7 +45,11 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 /**
- * CINEMATIC VIDEO - OPTIMIZAT PENTRU MOTOROLA MOTO G34 5G (Android 14 / Snapdragon 695)
+ * CINEMATIC VIDEO - OPTIMIZAT PENTRU MOTOROLA MOTO G34 5G (Snapdragon 695 / Adreno 619)
+ * Include:
+ * - Detecție & Urmărire Automată Animale (Câini, Pisici etc.) prin EfficientDet-Lite0
+ * - Segmentare Neurală Portrete & Oameni prin Selfie Segmenter
+ * - Tap-to-Track (urmărire activă la atingere) + Rack Focus optic
  */
 class MainActivity : ComponentActivity() {
 
@@ -54,19 +59,22 @@ class MainActivity : ComponentActivity() {
         private const val VIDEO_FPS = 30
         private const val VIDEO_BITRATE = 16_000_000
         private const val SEGMENTER_MODEL = "selfie_segmenter.tflite"
+        private const val OBJECT_DETECTOR_MODEL = "efficientdet_lite0.tflite"
     }
 
-    private lateinit var surfaceView: SurfaceView
+    private lateinit var textureView: TextureView
     private lateinit var btnRecord: ImageButton
     private lateinit var seekAperture: SeekBar
     private lateinit var txtAperture: TextView
     private lateinit var txtTimer: TextView
+    private lateinit var txtSubjectBadge: TextView
     private lateinit var focusRing: View
     private lateinit var switchCinematicGrade: Switch
 
     private lateinit var cameraExecutor: ExecutorService
     private var glRenderer: CinematicGLRenderer? = null
     @Volatile private var imageSegmenter: ImageSegmenter? = null
+    @Volatile private var objectDetector: ObjectDetector? = null
 
     private var cameraControl: CameraControl? = null
     private val isRecording = AtomicBoolean(false)
@@ -75,11 +83,22 @@ class MainActivity : ComponentActivity() {
 
     @Volatile private var currentApertureFStop: Float = 2.0f
     @Volatile private var targetFocusPoint = floatArrayOf(0.5f, 0.5f)
+    @Volatile private var targetSubjectRadius = floatArrayOf(0.24f, 0.32f)
     @Volatile private var enableCinematicColor = true
+    @Volatile private var manualSubjectLock = false
+    @Volatile private var lastAutoFocusTimestamp = 0L
 
     private val latestMaskBuffer = AtomicReference<ByteBuffer?>(null)
     @Volatile private var maskWidth = 256
     @Volatile private var maskHeight = 256
+    @Volatile private var personDetectedRatio = 0f
+
+    // Tracker vizual pentru urmărirea subiectului (câine / obiect atins)
+    private var trackedPatch: IntArray? = null
+    private val patchSize = 24
+    @Volatile private var trackedNormX = 0.5f
+    @Volatile private var trackedNormY = 0.5f
+    @Volatile private var pendingTemplateCapture = false
 
     private val requiredPermissions = arrayOf(
         Manifest.permission.CAMERA,
@@ -92,11 +111,7 @@ class MainActivity : ComponentActivity() {
         if (permissions[Manifest.permission.CAMERA] == true) {
             startCinematicPipeline()
         } else {
-            Toast.makeText(
-                this,
-                "Permisiunea pentru cameră este obligatorie.",
-                Toast.LENGTH_LONG
-            ).show()
+            Toast.makeText(this, "Permisiunea pentru cameră este obligatorie.", Toast.LENGTH_LONG).show()
             finish()
         }
     }
@@ -117,11 +132,10 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startCinematicPipeline() {
-        // Inițializează segmentarea AI în fundal ca să nu blocheze sau să închidă UI-ul
         cameraExecutor.execute {
-            initMediaPipeSegmenterSafe()
+            initMediaPipeModelsSafe()
         }
-        setupSurfaceAndCamera()
+        setupTextureViewAndCamera()
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -130,20 +144,20 @@ class MainActivity : ComponentActivity() {
             setBackgroundColor(android.graphics.Color.BLACK)
         }
 
-        surfaceView = SurfaceView(this).apply {
+        textureView = TextureView(this).apply {
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
         }
-        rootLayout.addView(surfaceView)
+        rootLayout.addView(textureView)
 
         focusRing = View(this).apply {
-            layoutParams = FrameLayout.LayoutParams(160, 160)
+            layoutParams = FrameLayout.LayoutParams(180, 180)
             background = android.graphics.drawable.GradientDrawable().apply {
                 setStroke(4, android.graphics.Color.parseColor("#FFD60A"))
                 setColor(android.graphics.Color.TRANSPARENT)
-                cornerRadius = 16f
+                cornerRadius = 18f
             }
             visibility = View.GONE
         }
@@ -194,6 +208,28 @@ class MainActivity : ComponentActivity() {
         topBar.addView(txtTimer)
         topBar.addView(switchCinematicGrade)
         rootLayout.addView(topBar)
+
+        // Indicator inteligent subiect detectat (ex: "CÂINE DETECTAT • URMĂRIRE ACTIVĂ")
+        txtSubjectBadge = TextView(this).apply {
+            text = "AUTO AI: PERSOANE & ANIMALE"
+            setTextColor(android.graphics.Color.parseColor("#FFD60A"))
+            textSize = 11f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setPadding(28, 10, 28, 10)
+            background = android.graphics.drawable.GradientDrawable().apply {
+                setColor(android.graphics.Color.parseColor("#99111111"))
+                cornerRadius = 40f
+                setStroke(2, android.graphics.Color.parseColor("#55FFD60A"))
+            }
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            ).apply {
+                topMargin = 165
+            }
+        }
+        rootLayout.addView(txtSubjectBadge)
 
         val bottomPanel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -246,11 +282,11 @@ class MainActivity : ComponentActivity() {
         bottomPanel.addView(btnRecord)
         rootLayout.addView(bottomPanel)
 
-        surfaceView.setOnTouchListener { _, event ->
-            if (event.action == MotionEvent.ACTION_DOWN && surfaceView.width > 0 && surfaceView.height > 0) {
-                val x = event.x / surfaceView.width.toFloat()
-                val y = event.y / surfaceView.height.toFloat()
-                triggerRackFocus(event.x, event.y, x, y)
+        textureView.setOnTouchListener { _, event ->
+            if (event.action == MotionEvent.ACTION_DOWN && textureView.width > 0 && textureView.height > 0) {
+                val x = event.x / textureView.width.toFloat()
+                val y = event.y / textureView.height.toFloat()
+                triggerRackFocus(event.x, event.y, x, y, isManual = true)
             }
             true
         }
@@ -268,16 +304,10 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    /**
-     * Inițializare sigură pentru Snapdragon 695:
-     * Încearcă CPU optimizat (4 nuclee Kryo 660) care este extrem de rapid pentru 256x256
-     * și evită crash-urile de driver OpenCL/EGL de pe Adreno 619 în Android 14.
-     */
-    private fun initMediaPipeSegmenterSafe() {
+    private fun initMediaPipeModelsSafe() {
+        // 1. Inițializare Segmentare Portret / Persoane
         try {
-            // Verifică dacă fișierul model există în assets
             assets.open(SEGMENTER_MODEL).close()
-
             val baseOptions = BaseOptions.builder()
                 .setDelegate(Delegate.CPU)
                 .setModelAssetPath(SEGMENTER_MODEL)
@@ -292,16 +322,98 @@ class MainActivity : ComponentActivity() {
                     processSegmentationResult(result)
                 }
                 .setErrorListener { error ->
-                    Log.e(TAG, "Eroare MediaPipe: ${error.message}")
+                    Log.e(TAG, "Eroare Segmenter: ${error.message}")
                 }
                 .build()
 
             imageSegmenter = ImageSegmenter.createFromOptions(this, options)
-            Log.i(TAG, "Segmenter AI pornit cu succes!")
         } catch (t: Throwable) {
-            Log.e(TAG, "Eroare la inițializarea AI: ${t.message}", t)
+            Log.e(TAG, "Eroare inițializare Segmenter: ${t.message}", t)
+        }
+
+        // 2. Inițializare Detector Obiecte & Animale (Câini, Pisici, Păsări etc.)
+        try {
+            assets.open(OBJECT_DETECTOR_MODEL).close()
+            val detectorBase = BaseOptions.builder()
+                .setDelegate(Delegate.CPU)
+                .setModelAssetPath(OBJECT_DETECTOR_MODEL)
+                .build()
+
+            val detectorOptions = ObjectDetector.ObjectDetectorOptions.builder()
+                .setBaseOptions(detectorBase)
+                .setRunningMode(RunningMode.LIVE_STREAM)
+                .setMaxResults(4)
+                .setScoreThreshold(0.38f)
+                .setCategoryAllowlist(listOf("dog", "cat", "bird", "horse", "sheep", "cow", "person"))
+                .setResultListener { result: ObjectDetectorResult, image ->
+                    processAnimalAndSubjectDetection(result, image.width, image.height)
+                }
+                .setErrorListener { error ->
+                    Log.e(TAG, "Eroare ObjectDetector: ${error.message}")
+                }
+                .build()
+
+            objectDetector = ObjectDetector.createFromOptions(this, detectorOptions)
+        } catch (t: Throwable) {
+            Log.e(TAG, "Eroare inițializare ObjectDetector: ${t.message}", t)
+        }
+    }
+
+    private fun processAnimalAndSubjectDetection(result: ObjectDetectorResult, imgW: Int, imgH: Int) {
+        val detections = result.detections()
+        if (detections.isEmpty() || imgW <= 0 || imgH <= 0) return
+
+        // Prioritizăm câinii și animalele de companie în fața altor obiecte
+        val preferredAnimal = detections.firstOrNull { det ->
+            val cat = det.categories().firstOrNull()?.categoryName()?.lowercase(Locale.US) ?: ""
+            cat == "dog" || cat == "cat" || cat == "bird" || cat == "horse"
+        } ?: detections.firstOrNull() ?: return
+
+        val categoryName = preferredAnimal.categories().firstOrNull()?.categoryName()?.lowercase(Locale.US) ?: "subiect"
+        val box = preferredAnimal.boundingBox()
+
+        val centerX = (box.centerX() / imgW.toFloat()).coerceIn(0.05f, 0.95f)
+        val centerY = (box.centerY() / imgH.toFloat()).coerceIn(0.05f, 0.95f)
+        val radiusX = ((box.width() / imgW.toFloat()) * 0.58f).coerceIn(0.14f, 0.48f)
+        val radiusY = ((box.height() / imgH.toFloat()) * 0.58f).coerceIn(0.16f, 0.55f)
+
+        // Dacă utilizatorul a apăsat manual pe un alt subiect, verificăm dacă detecția AI corespunde zonei
+        val distToManual = kotlin.math.hypot(centerX - trackedNormX, centerY - trackedNormY)
+        if (!manualSubjectLock || distToManual < 0.25f) {
+            trackedNormX = trackedNormX * 0.35f + centerX * 0.65f
+            trackedNormY = trackedNormY * 0.35f + centerY * 0.65f
+            targetFocusPoint = floatArrayOf(trackedNormX, 1.0f - trackedNormY)
+            targetSubjectRadius = floatArrayOf(radiusX, radiusY)
+            pendingTemplateCapture = true
+
+            val labelRo = when (categoryName) {
+                "dog" -> "CÂINE DETECTAT • URMĂRIRE ACTIVĂ"
+                "cat" -> "PISICĂ DETECTATĂ • URMĂRIRE ACTIVĂ"
+                "bird" -> "PASĂRE DETECTATĂ • URMĂRIRE"
+                "person" -> "PERSOANĂ • MOD PORTRET"
+                else -> "SUBIECT • URMĂRIRE ACTIVĂ"
+            }
+
             runOnUiThread {
-                Toast.makeText(this, "AI Bokeh Fallback activat", Toast.LENGTH_SHORT).show()
+                txtSubjectBadge.text = labelRo
+                if (textureView.width > 0 && textureView.height > 0) {
+                    val boxW = (box.width() / imgW.toFloat() * textureView.width).toInt().coerceIn(130, 520)
+                    val boxH = (box.height() / imgH.toFloat() * textureView.height).toInt().coerceIn(130, 620)
+                    val params = focusRing.layoutParams
+                    params.width = boxW
+                    params.height = boxH
+                    focusRing.layoutParams = params
+                    focusRing.x = trackedNormX * textureView.width - boxW / 2f
+                    focusRing.y = trackedNormY * textureView.height - boxH / 2f
+                    focusRing.visibility = View.VISIBLE
+                }
+            }
+
+            // Actualizăm autofocusul fizic al camerei Motorola G34 5G la fiecare 1.2 secunde pe animal
+            val now = System.currentTimeMillis()
+            if (now - lastAutoFocusTimestamp > 1200 && textureView.width > 0 && textureView.height > 0) {
+                lastAutoFocusTimestamp = now
+                triggerHardwareAutofocusOnly(trackedNormX * textureView.width, trackedNormY * textureView.height)
             }
         }
     }
@@ -319,10 +431,13 @@ class MainActivity : ComponentActivity() {
                 val floatBuffer = ByteBufferExtractor.extract(maskImage).asFloatBuffer()
                 val byteBuffer = ByteBuffer.allocateDirect(w * h)
                 floatBuffer.rewind()
+                var foregroundPixels = 0
                 for (i in 0 until (w * h)) {
                     val confidence = floatBuffer.get().coerceIn(0f, 1f)
+                    if (confidence > 0.5f) foregroundPixels++
                     byteBuffer.put((confidence * 255f).toInt().toByte())
                 }
+                personDetectedRatio = foregroundPixels.toFloat() / (w * h).toFloat()
                 byteBuffer.rewind()
                 latestMaskBuffer.set(byteBuffer)
             }
@@ -331,24 +446,37 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun setupSurfaceAndCamera() {
-        surfaceView.holder.addCallback(object : SurfaceHolder.Callback {
-            override fun surfaceCreated(holder: SurfaceHolder) {
-                glRenderer = CinematicGLRenderer(holder.surface) { cameraSurfaceTexture ->
+    private fun setupTextureViewAndCamera() {
+        val startRenderer: (SurfaceTexture, Int, Int) -> Unit = { st, w, h ->
+            if (glRenderer == null) {
+                glRenderer = CinematicGLRenderer(Surface(st), w, h) { cameraSurfaceTexture ->
                     runOnUiThread { startCameraX(cameraSurfaceTexture) }
                 }
                 glRenderer?.start()
             }
+        }
 
-            override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+        if (textureView.isAvailable && textureView.surfaceTexture != null) {
+            startRenderer(textureView.surfaceTexture!!, textureView.width, textureView.height)
+        }
+
+        textureView.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+            override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
+                startRenderer(surface, width, height)
+            }
+
+            override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) {
                 glRenderer?.updateViewport(width, height)
             }
 
-            override fun surfaceDestroyed(holder: SurfaceHolder) {
+            override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
                 glRenderer?.release()
                 glRenderer = null
+                return true
             }
-        })
+
+            override fun onSurfaceTextureUpdated(surface: SurfaceTexture) {}
+        }
     }
 
     @SuppressLint("RestrictedApi")
@@ -404,11 +532,7 @@ class MainActivity : ComponentActivity() {
 
     private fun analyzeFrameForBokeh(imageProxy: ImageProxy) {
         val segmenter = imageSegmenter
-        if (segmenter == null) {
-            imageProxy.close()
-            return
-        }
-
+        val detector = objectDetector
         try {
             val bitmap = imageProxy.toBitmap()
             val rotation = imageProxy.imageInfo.rotationDegrees.toFloat()
@@ -418,8 +542,18 @@ class MainActivity : ComponentActivity() {
             } else {
                 bitmap
             }
+
+            // 1. Urmărire rapidă între cadrele AI (menține pătratul lipit de câine la mișcări bruște)
+            updateSubjectTracking(finalBitmap)
+
+            val timestampMs = System.nanoTime() / 1_000_000
             val mpImage = BitmapImageBuilder(finalBitmap).build()
-            segmenter.segmentAsync(mpImage, System.nanoTime() / 1_000_000)
+
+            // 2. Detecție animale (câini, pisici etc.)
+            detector?.detectAsync(mpImage, timestampMs)
+
+            // 3. Segmentare persoane
+            segmenter?.segmentAsync(mpImage, timestampMs)
         } catch (e: Exception) {
             Log.w(TAG, "Frame skip: ${e.message}")
         } finally {
@@ -427,33 +561,119 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun triggerRackFocus(rawX: Float, rawY: Float, normX: Float, normY: Float) {
-        targetFocusPoint = floatArrayOf(normX, 1.0f - normY)
+    private fun updateSubjectTracking(frame: Bitmap) {
+        val fw = frame.width
+        val fh = frame.height
+        if (fw <= patchSize * 2 || fh <= patchSize * 2) return
 
-        focusRing.x = rawX - 80f
-        focusRing.y = rawY - 80f
+        val cx = (trackedNormX * fw).toInt().coerceIn(patchSize, fw - patchSize - 1)
+        val cy = (trackedNormY * fh).toInt().coerceIn(patchSize, fh - patchSize - 1)
+
+        if (pendingTemplateCapture) {
+            val patch = IntArray(patchSize * patchSize)
+            frame.getPixels(patch, 0, patchSize, cx - patchSize / 2, cy - patchSize / 2, patchSize, patchSize)
+            trackedPatch = patch
+            pendingTemplateCapture = false
+            return
+        }
+
+        val template = trackedPatch ?: return
+        if (!manualSubjectLock && focusRing.visibility != View.VISIBLE) return
+
+        val searchRadius = 46
+        val step = 4
+        var bestScore = Long.MAX_VALUE
+        var bestX = cx
+        var bestY = cy
+
+        val minX = (cx - searchRadius).coerceAtLeast(patchSize)
+        val maxX = (cx + searchRadius).coerceAtMost(fw - patchSize - 1)
+        val minY = (cy - searchRadius).coerceAtLeast(patchSize)
+        val maxY = (cy + searchRadius).coerceAtMost(fh - patchSize - 1)
+
+        val candidate = IntArray(patchSize * patchSize)
+        var sy = minY
+        while (sy <= maxY) {
+            var sx = minX
+            while (sx <= maxX) {
+                frame.getPixels(candidate, 0, patchSize, sx - patchSize / 2, sy - patchSize / 2, patchSize, patchSize)
+                var sad = 0L
+                var i = 0
+                while (i < candidate.size) {
+                    val c1 = template[i]
+                    val c2 = candidate[i]
+                    val dr = ((c1 shr 16) and 0xFF) - ((c2 shr 16) and 0xFF)
+                    val dg = ((c1 shr 8) and 0xFF) - ((c2 shr 8) and 0xFF)
+                    val db = (c1 and 0xFF) - (c2 and 0xFF)
+                    sad += kotlin.math.abs(dr) + kotlin.math.abs(dg) + kotlin.math.abs(db)
+                    i += 2
+                }
+                if (sad < bestScore) {
+                    bestScore = sad
+                    bestX = sx
+                    bestY = sy
+                }
+                sx += step
+            }
+            sy += step
+        }
+
+        trackedNormX = trackedNormX * 0.45f + (bestX.toFloat() / fw) * 0.55f
+        trackedNormY = trackedNormY * 0.45f + (bestY.toFloat() / fh) * 0.55f
+        targetFocusPoint = floatArrayOf(trackedNormX, 1.0f - trackedNormY)
+
+        frame.getPixels(template, 0, patchSize, bestX - patchSize / 2, bestY - patchSize / 2, patchSize, patchSize)
+
+        runOnUiThread {
+            if (textureView.width > 0 && textureView.height > 0 && focusRing.visibility == View.VISIBLE) {
+                focusRing.x = trackedNormX * textureView.width - focusRing.width / 2f
+                focusRing.y = trackedNormY * textureView.height - focusRing.height / 2f
+            }
+        }
+    }
+
+    private fun triggerRackFocus(rawX: Float, rawY: Float, normX: Float, normY: Float, isManual: Boolean) {
+        trackedNormX = normX
+        trackedNormY = normY
+        targetFocusPoint = floatArrayOf(normX, 1.0f - normY)
+        targetSubjectRadius = floatArrayOf(0.22f, 0.28f)
+        manualSubjectLock = isManual
+        pendingTemplateCapture = true
+
+        if (isManual) {
+            txtSubjectBadge.text = "SUBIECT BLOCAT • URMĂRIRE ACTIVĂ"
+        }
+
+        val params = focusRing.layoutParams
+        params.width = 180
+        params.height = 180
+        focusRing.layoutParams = params
+
+        focusRing.x = rawX - 90f
+        focusRing.y = rawY - 90f
         focusRing.visibility = View.VISIBLE
-        focusRing.scaleX = 1.4f
-        focusRing.scaleY = 1.4f
+        focusRing.scaleX = 1.35f
+        focusRing.scaleY = 1.35f
         focusRing.alpha = 1.0f
 
         focusRing.animate()
             .scaleX(1.0f)
             .scaleY(1.0f)
-            .setDuration(250)
-            .withEndAction {
-                focusRing.animate().alpha(0.3f).setDuration(800).start()
-            }
+            .setDuration(220)
             .start()
 
+        triggerHardwareAutofocusOnly(rawX, rawY)
+    }
+
+    private fun triggerHardwareAutofocusOnly(rawX: Float, rawY: Float) {
         try {
             val factory = SurfaceOrientedMeteringPointFactory(
-                surfaceView.width.toFloat(),
-                surfaceView.height.toFloat()
+                textureView.width.toFloat(),
+                textureView.height.toFloat()
             )
             val point = factory.createPoint(rawX, rawY)
             val action = FocusMeteringAction.Builder(point, FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE)
-                .setAutoCancelDuration(3, java.util.concurrent.TimeUnit.SECONDS)
+                .setAutoCancelDuration(4, java.util.concurrent.TimeUnit.SECONDS)
                 .build()
             cameraControl?.startFocusAndMetering(action)
         } catch (e: Exception) {
@@ -537,17 +757,20 @@ class MainActivity : ComponentActivity() {
         if (isRecording.get()) stopRecording()
         glRenderer?.release()
         try { imageSegmenter?.close() } catch (_: Exception) {}
+        try { objectDetector?.close() } catch (_: Exception) {}
         cameraExecutor.shutdown()
     }
 
     private inner class CinematicGLRenderer(
         private val displaySurface: Surface,
+        initWidth: Int,
+        initHeight: Int,
         private val onCameraTextureReady: (SurfaceTexture) -> Unit
     ) : Thread("CinematicGLThread") {
 
         @Volatile private var running = true
-        private var viewportWidth = 1080
-        private var viewportHeight = 2400
+        private var viewportWidth = initWidth
+        private var viewportHeight = initHeight
 
         private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
         private var eglContext: EGLContext = EGL14.EGL_NO_CONTEXT
@@ -570,6 +793,8 @@ class MainActivity : ComponentActivity() {
 
         private var smoothFocusX = 0.5f
         private var smoothFocusY = 0.5f
+        private var smoothRadiusX = 0.24f
+        private var smoothRadiusY = 0.30f
 
         private val quadVertices: FloatBuffer = ByteBuffer.allocateDirect(16 * 4)
             .order(ByteOrder.nativeOrder())
@@ -600,18 +825,20 @@ class MainActivity : ComponentActivity() {
                         cameraSurfaceTexture.getTransformMatrix(transformMatrix)
                         uploadLatestMaskToGPU()
 
-                        smoothFocusX += (targetFocusPoint[0] - smoothFocusX) * 0.12f
-                        smoothFocusY += (targetFocusPoint[1] - smoothFocusY) * 0.12f
+                        smoothFocusX += (targetFocusPoint[0] - smoothFocusX) * 0.14f
+                        smoothFocusY += (targetFocusPoint[1] - smoothFocusY) * 0.14f
+                        smoothRadiusX += (targetSubjectRadius[0] - smoothRadiusX) * 0.12f
+                        smoothRadiusY += (targetSubjectRadius[1] - smoothRadiusY) * 0.12f
 
                         EGL14.eglMakeCurrent(eglDisplay, eglWindowSurface, eglWindowSurface, eglContext)
-                        GLES30.glViewport(0, 0, viewportWidth, viewportHeight)
+                        GLES20.glViewport(0, 0, viewportWidth, viewportHeight)
                         drawCinematicFrame(transformMatrix)
                         EGL14.eglSwapBuffers(eglDisplay, eglWindowSurface)
 
                         if (isEncoding.get() && eglEncoderSurface != EGL14.EGL_NO_SURFACE) {
                             drainEncoder(false)
                             EGL14.eglMakeCurrent(eglDisplay, eglEncoderSurface, eglEncoderSurface, eglContext)
-                            GLES30.glViewport(0, 0, VIDEO_SIZE.height, VIDEO_SIZE.width)
+                            GLES20.glViewport(0, 0, VIDEO_SIZE.height, VIDEO_SIZE.width)
                             drawCinematicFrame(transformMatrix)
                             EGLExt.eglPresentationTimeANDROID(
                                 eglDisplay,
@@ -625,7 +852,7 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             } catch (e: Exception) {
-                Log.e(TAG, "Eroare în thread-ul OpenGL: ${e.message}", e)
+                Log.e(TAG, "Eroare OpenGL: ${e.message}", e)
             } finally {
                 releaseResources()
             }
@@ -651,7 +878,7 @@ class MainActivity : ComponentActivity() {
             EGL14.eglChooseConfig(eglDisplay, attribList, 0, configs, 0, 1, numConfigs, 0)
 
             val contextAttribs = intArrayOf(
-                EGL14.EGL_CONTEXT_CLIENT_VERSION, 3,
+                EGL14.EGL_CONTEXT_CLIENT_VERSION, 2,
                 EGL14.EGL_NONE
             )
             eglContext = EGL14.eglCreateContext(
@@ -667,25 +894,24 @@ class MainActivity : ComponentActivity() {
 
         private fun initGLResources() {
             val textures = IntArray(2)
-            GLES30.glGenTextures(2, textures, 0)
+            GLES20.glGenTextures(2, textures, 0)
             cameraTextureId = textures[0]
             maskTextureId = textures[1]
 
-            GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, cameraTextureId)
-            GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
-            GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+            GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, cameraTextureId)
+            GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+            GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
 
-            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, maskTextureId)
-            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
-            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
-            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
-            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTextureId)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
 
-            // Inițializează masca cu o textură neagră 1x1 pentru a evita artefacte înainte de primul cadru AI
             val emptyMask = ByteBuffer.allocateDirect(1).put(0.toByte()).apply { position(0) }
-            GLES30.glTexImage2D(
-                GLES30.GL_TEXTURE_2D, 0, GLES30.GL_R8, 1, 1, 0,
-                GLES30.GL_RED, GLES30.GL_UNSIGNED_BYTE, emptyMask
+            GLES20.glTexImage2D(
+                GLES20.GL_TEXTURE_2D, 0, GLES20.GL_LUMINANCE, 1, 1, 0,
+                GLES20.GL_LUMINANCE, GLES20.GL_UNSIGNED_BYTE, emptyMask
             )
 
             cameraSurfaceTexture = SurfaceTexture(cameraTextureId).apply {
@@ -701,61 +927,69 @@ class MainActivity : ComponentActivity() {
             val h = maskHeight
             if (buffer.remaining() < w * h) return
 
-            GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
-            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, maskTextureId)
-            GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 1)
-            GLES30.glTexImage2D(
-                GLES30.GL_TEXTURE_2D,
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTextureId)
+            GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1)
+            GLES20.glTexImage2D(
+                GLES20.GL_TEXTURE_2D,
                 0,
-                GLES30.GL_R8,
+                GLES20.GL_LUMINANCE,
                 w,
                 h,
                 0,
-                GLES30.GL_RED,
-                GLES30.GL_UNSIGNED_BYTE,
+                GLES20.GL_LUMINANCE,
+                GLES20.GL_UNSIGNED_BYTE,
                 buffer
             )
         }
 
         private fun drawCinematicFrame(stMatrix: FloatArray) {
-            GLES30.glUseProgram(shaderProgram)
+            GLES20.glUseProgram(shaderProgram)
 
             quadVertices.position(0)
-            val posLoc = GLES30.glGetAttribLocation(shaderProgram, "aPosition")
-            GLES30.glEnableVertexAttribArray(posLoc)
-            GLES30.glVertexAttribPointer(posLoc, 2, GLES30.GL_FLOAT, false, 16, quadVertices)
+            val posLoc = GLES20.glGetAttribLocation(shaderProgram, "aPosition")
+            GLES20.glEnableVertexAttribArray(posLoc)
+            GLES20.glVertexAttribPointer(posLoc, 2, GLES20.GL_FLOAT, false, 16, quadVertices)
 
             quadVertices.position(2)
-            val texLoc = GLES30.glGetAttribLocation(shaderProgram, "aTexCoord")
-            GLES30.glEnableVertexAttribArray(texLoc)
-            GLES30.glVertexAttribPointer(texLoc, 2, GLES30.GL_FLOAT, false, 16, quadVertices)
+            val texLoc = GLES20.glGetAttribLocation(shaderProgram, "aTexCoord")
+            GLES20.glEnableVertexAttribArray(texLoc)
+            GLES20.glVertexAttribPointer(texLoc, 2, GLES20.GL_FLOAT, false, 16, quadVertices)
 
-            GLES30.glUniformMatrix4fv(
-                GLES30.glGetUniformLocation(shaderProgram, "uSTMatrix"),
+            GLES20.glUniformMatrix4fv(
+                GLES20.glGetUniformLocation(shaderProgram, "uSTMatrix"),
                 1, false, stMatrix, 0
             )
-            GLES30.glUniform1f(
-                GLES30.glGetUniformLocation(shaderProgram, "uAperture"),
+            GLES20.glUniform1f(
+                GLES20.glGetUniformLocation(shaderProgram, "uAperture"),
                 currentApertureFStop
             )
-            GLES30.glUniform2f(
-                GLES30.glGetUniformLocation(shaderProgram, "uFocusPoint"),
+            GLES20.glUniform2f(
+                GLES20.glGetUniformLocation(shaderProgram, "uFocusPoint"),
                 smoothFocusX, smoothFocusY
             )
-            GLES30.glUniform1i(
-                GLES30.glGetUniformLocation(shaderProgram, "uEnableGrade"),
+            GLES20.glUniform2f(
+                GLES20.glGetUniformLocation(shaderProgram, "uSubjectRadius"),
+                smoothRadiusX, smoothRadiusY
+            )
+            GLES20.glUniform1i(
+                GLES20.glGetUniformLocation(shaderProgram, "uEnableGrade"),
                 if (enableCinematicColor) 1 else 0
             )
+            GLES20.glUniform1f(
+                GLES20.glGetUniformLocation(shaderProgram, "uHasPerson"),
+                if (personDetectedRatio > 0.04f) 1.0f else 0.0f
+            )
 
-            GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
-            GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, cameraTextureId)
-            GLES30.glUniform1i(GLES30.glGetUniformLocation(shaderProgram, "uCameraTex"), 0)
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+            GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, cameraTextureId)
+            GLES20.glUniform1i(GLES20.glGetUniformLocation(shaderProgram, "uCameraTex"), 0)
 
-            GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
-            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, maskTextureId)
-            GLES30.glUniform1i(GLES30.glGetUniformLocation(shaderProgram, "uMaskTex"), 1)
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTextureId)
+            GLES20.glUniform1i(GLES20.glGetUniformLocation(shaderProgram, "uMaskTex"), 1)
 
-            GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
         }
 
         fun startVideoEncoding(outputFile: File, onComplete: (File) -> Unit) {
@@ -865,30 +1099,30 @@ class MainActivity : ComponentActivity() {
         }
 
         private fun createShaderProgram(vertexSrc: String, fragmentSrc: String): Int {
-            val vs = compileShader(GLES30.GL_VERTEX_SHADER, vertexSrc)
-            val fs = compileShader(GLES30.GL_FRAGMENT_SHADER, fragmentSrc)
-            return GLES30.glCreateProgram().also {
-                GLES30.glAttachShader(it, vs)
-                GLES30.glAttachShader(it, fs)
-                GLES30.glLinkProgram(it)
+            val vs = compileShader(GLES20.GL_VERTEX_SHADER, vertexSrc)
+            val fs = compileShader(GLES20.GL_FRAGMENT_SHADER, fragmentSrc)
+            return GLES20.glCreateProgram().also {
+                GLES20.glAttachShader(it, vs)
+                GLES20.glAttachShader(it, fs)
+                GLES20.glLinkProgram(it)
             }
         }
 
         private fun compileShader(type: Int, src: String): Int {
-            return GLES30.glCreateShader(type).also {
-                GLES30.glShaderSource(it, src)
-                GLES30.glCompileShader(it)
+            return GLES20.glCreateShader(type).also {
+                GLES20.glShaderSource(it, src)
+                GLES20.glCompileShader(it)
             }
         }
     }
 }
 
-private const val VERTEX_SHADER = """#version 300 es
-in vec4 aPosition;
-in vec4 aTexCoord;
+private const val VERTEX_SHADER = """
+attribute vec4 aPosition;
+attribute vec4 aTexCoord;
 uniform mat4 uSTMatrix;
-out vec2 vTexCoord;
-out vec2 vScreenCoord;
+varying vec2 vTexCoord;
+varying vec2 vScreenCoord;
 
 void main() {
     gl_Position = aPosition;
@@ -897,46 +1131,66 @@ void main() {
 }
 """
 
-private const val FRAGMENT_SHADER_CINEMATIC = """#version 300 es
-#extension GL_OES_EGL_image_external_essl3 : require
+private const val FRAGMENT_SHADER_CINEMATIC = """
+#extension GL_OES_EGL_image_external : require
 precision highp float;
 
-in vec2 vTexCoord;
-in vec2 vScreenCoord;
+varying vec2 vTexCoord;
+varying vec2 vScreenCoord;
 
+uniform mat4 uSTMatrix;
 uniform samplerExternalOES uCameraTex;
 uniform sampler2D uMaskTex;
 uniform float uAperture;
 uniform vec2 uFocusPoint;
+uniform vec2 uSubjectRadius;
 uniform int uEnableGrade;
-
-out vec4 fragColor;
+uniform float uHasPerson;
 
 const float GOLDEN_ANGLE = 2.39996323;
-const int BOKEH_SAMPLES = 24;
+const int BOKEH_SAMPLES = 28;
 
 void main() {
-    vec4 sharpColor = texture(uCameraTex, vTexCoord);
+    vec4 sharpColor = texture2D(uCameraTex, vTexCoord);
 
-    vec2 maskUV = vec2(vScreenCoord.x, 1.0 - vScreenCoord.y);
-    float maskCenter = texture(uMaskTex, maskUV).r;
+    // 1. Mască AI pentru persoane
+    vec2 maskUV = vec2(vScreenCoord.x, vScreenCoord.y);
+    float maskCenter = texture2D(uMaskTex, maskUV).r;
     float maskBlur = (
-        texture(uMaskTex, maskUV + vec2( 0.004,  0.004)).r +
-        texture(uMaskTex, maskUV + vec2(-0.004,  0.004)).r +
-        texture(uMaskTex, maskUV + vec2( 0.004, -0.004)).r +
-        texture(uMaskTex, maskUV + vec2(-0.004, -0.004)).r
+        texture2D(uMaskTex, maskUV + vec2( 0.005,  0.005)).r +
+        texture2D(uMaskTex, maskUV + vec2(-0.005,  0.005)).r +
+        texture2D(uMaskTex, maskUV + vec2( 0.005, -0.005)).r +
+        texture2D(uMaskTex, maskUV + vec2(-0.005, -0.005)).r
     ) * 0.25;
-    float subjectMask = smoothstep(0.25, 0.78, mix(maskCenter, maskBlur, 0.5));
+    float aiPersonMask = smoothstep(0.30, 0.75, mix(maskCenter, maskBlur, 0.5)) * uHasPerson;
 
-    float distFromFocus = distance(vScreenCoord, uFocusPoint);
-    float depthGradient = clamp((1.0 - subjectMask) * (0.45 + distFromFocus * 0.85), 0.0, 1.0);
+    // 2. Decupaj inteligent adaptat la dimensiunea animalului/subiectului (câine, pisică etc.)
+    vec3 focusColor = texture2D(uCameraTex, (uSTMatrix * vec4(uFocusPoint, 0.0, 1.0)).xy).rgb;
+    float colorSimilarity = 1.0 - smoothstep(0.08, 0.45, distance(sharpColor.rgb, focusColor));
 
-    float apertureFactor = clamp((6.0 - uAperture) / 4.6, 0.0, 1.0);
-    float blurRadius = depthGradient * apertureFactor * 0.022;
+    vec2 normalizedDelta = (vScreenCoord - uFocusPoint) / max(uSubjectRadius, vec2(0.12));
+    float ellipticalDist = length(normalizedDelta);
+
+    // Corpul animalului rămâne clar, iar conturul blănii se îmbină natural cu fundalul
+    float subjectCore = 1.0 - smoothstep(0.65, 1.15, ellipticalDist);
+    float subjectFurEdge = (1.0 - smoothstep(0.85, 1.55, ellipticalDist)) * colorSimilarity;
+    float trackedSubjectMask = clamp(max(subjectCore, subjectFurEdge * 0.90), 0.0, 1.0);
+
+    float finalSubjectSharpness = max(aiPersonMask, trackedSubjectMask);
+
+    // Profunzime progresivă în funcție de distanța față de planul de focalizare
+    float progressiveDepth = clamp(
+        (1.0 - finalSubjectSharpness) * smoothstep(0.55, 1.85, ellipticalDist + (1.0 - finalSubjectSharpness) * 0.45),
+        0.0,
+        1.0
+    );
+
+    float apertureFactor = clamp((5.6 - uAperture) / 4.2, 0.0, 1.0);
+    float blurRadius = progressiveDepth * apertureFactor * 0.020;
 
     vec3 finalRGB = sharpColor.rgb;
 
-    if (blurRadius > 0.001) {
+    if (blurRadius > 0.0008) {
         vec3 accColor = vec3(0.0);
         float totalWeight = 0.0;
 
@@ -946,16 +1200,16 @@ void main() {
             float theta = fi * GOLDEN_ANGLE;
             vec2 offset = vec2(cos(theta), sin(theta)) * r * vec2(1.0, 0.5625);
 
-            vec3 sampleCol = texture(uCameraTex, vTexCoord + offset).rgb;
+            vec3 sampleCol = texture2D(uCameraTex, vTexCoord + offset).rgb;
 
             float luma = dot(sampleCol, vec3(0.299, 0.587, 0.114));
-            float bokehHighlight = 1.0 + pow(max(luma - 0.65, 0.0), 2.0) * 6.0;
+            float bokehHighlight = 1.0 + pow(max(luma - 0.68, 0.0), 2.0) * 5.0;
 
             accColor += sampleCol * bokehHighlight;
             totalWeight += bokehHighlight;
         }
         vec3 bokehColor = accColor / totalWeight;
-        finalRGB = mix(sharpColor.rgb, bokehColor, smoothstep(0.0, 0.35, depthGradient));
+        finalRGB = mix(sharpColor.rgb, bokehColor, smoothstep(0.0, 0.25, progressiveDepth));
     }
 
     if (uEnableGrade == 1) {
@@ -964,6 +1218,6 @@ void main() {
         finalRGB.b = pow(finalRGB.b, 1.03);
     }
 
-    fragColor = vec4(finalRGB, 1.0);
+    gl_FragColor = vec4(finalRGB, 1.0);
 }
 """
